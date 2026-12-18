@@ -1,0 +1,300 @@
+name: Vespera Client APK Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Insert Telegram API credentials from secrets
+        env:
+          TG_APP_ID: ${{ secrets.TG_APP_ID }}
+          TG_APP_HASH: ${{ secrets.TG_APP_HASH }}
+        run: |
+          if [ -z "$TG_APP_ID" ] || [ -z "$TG_APP_HASH" ]; then
+            echo "::error::Add repository secrets TG_APP_ID and TG_APP_HASH (Settings -> Secrets and variables -> Actions)"
+            exit 1
+          fi
+          sed -i -E "s/(APP_ID = )[0-9]+;/\1${TG_APP_ID};/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+          sed -i -E "s/(APP_HASH = )\"[^\"]*\";/\1\"${TG_APP_HASH}\";/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+          grep -c "APP_ID = 0;" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java && { echo "::error::APP_ID was not replaced"; exit 1; } || true
+
+      - name: Cache Gradle and Native Builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            **/.cxx
+            **/build/intermediates/cxx
+            **/build/intermediates/ndkBuild
+          key: ${{ runner.os }}-vespera-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle.properties', '**/libs.versions.toml', 'buildSrc/**') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-vespera-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle.properties', '**/libs.versions.toml', 'buildSrc/**') }}-
+            ${{ runner.os }}-vespera-
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          echo "Disk space before cleanup:"
+          df -h /
+
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /usr/local/lib/android/sdk/system-images
+          sudo rm -rf /usr/local/lib/android/sdk/emulator
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+
+          docker system prune -af --volumes || true
+
+          echo "Disk space after cleanup:"
+          df -h /
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358"
+
+      - name: Download all Git submodules
+        shell: bash
+        run: |
+          set -e
+
+          git config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
+          while read -r key path; do
+            section="${key%.path}"
+            url=$(git config -f .gitmodules --get "$section.url")
+            branch=$(git config -f .gitmodules --get "$section.branch" || true)
+
+            echo "Downloading: $path"
+
+            if [ -e "$path/.git" ]; then
+              echo "Already downloaded: $path"
+              continue
+            fi
+
+            if [ -n "$branch" ]; then
+              git clone --depth 1 --recurse-submodules --branch "$branch" "$url" "$path"
+            else
+              git clone --depth 1 --recurse-submodules "$url" "$path"
+            fi
+          done
+
+      - name: Fix Media module version
+        run: |
+          git -C TMessagesProj_Modules/media fetch --depth 1 origin 393837e1b6f2591d0fa943c176fefeb5952955ad
+          git -C TMessagesProj_Modules/media checkout FETCH_HEAD
+
+      - name: Configure Android architectures
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          changed = []
+
+          for root in ("TMessagesProj", "TMessagesProj_App"):
+              base = Path(root)
+              if not base.exists():
+                  continue
+
+              for path in base.rglob("*"):
+                  if not path.is_file() or path.suffix not in (".gradle", ".kts"):
+                      continue
+                  if ".git" in path.parts or "build" in path.parts:
+                      continue
+
+                  try:
+                      original = path.read_text()
+                  except (UnicodeDecodeError, OSError):
+                      continue
+
+                  lines = original.splitlines(keepends=True)
+                  updated = []
+
+                  for line in lines:
+                      if "abiFilters" in line:
+                          new_line = re.sub(
+                              r"""\s*,?\s*["'](?:x86_64|x86)["']""",
+                              "",
+                              line
+                          )
+                          updated.append(new_line)
+                      else:
+                          updated.append(line)
+
+                  result = "".join(updated)
+
+                  if result != original:
+                      path.write_text(result)
+                      changed.append(str(path))
+
+          print("Architecture configuration updated:")
+          for item in changed:
+              print(" -", item)
+
+          if not changed:
+              print("WARNING: No abiFilters lines were changed.")
+          PY
+
+          echo "Checking remaining ABI filters:"
+          grep -RIn "abiFilters" TMessagesProj TMessagesProj_App \
+            --include="*.gradle" --include="*.gradle.kts" || true
+
+      - name: Validate Android XML manifests
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          manifests = list(Path(".").rglob("AndroidManifest.xml"))
+          errors = []
+
+          for manifest in manifests:
+              if ".git" in manifest.parts or "build" in manifest.parts:
+                  continue
+
+              try:
+                  ET.parse(manifest)
+                  print(f"OK: {manifest}")
+              except ET.ParseError as error:
+                  errors.append((manifest, error))
+                  print(f"ERROR: {manifest}: {error}")
+
+          if errors:
+              raise SystemExit("Android XML manifest validation failed.")
+
+          print("All Android manifests are valid.")
+          PY
+
+      - name: Check available resources
+        shell: bash
+        run: |
+          echo "=== CPU ==="
+          nproc
+
+          echo "=== MEMORY ==="
+          free -h
+
+          echo "=== DISK ==="
+          df -h /
+
+          AVAILABLE=$(df --output=avail / | tail -1)
+          echo "Available KB: $AVAILABLE"
+
+          if [ "$AVAILABLE" -lt 8388608 ]; then
+            echo "ERROR: Less than 8 GB free before compilation."
+            exit 1
+          fi
+
+      - name: Validate standalone manifest merge
+        shell: bash
+        run: |
+          chmod +x gradlew
+
+          ./gradlew :TMessagesProj_AppStandalone:processAfatStandaloneMainManifest \
+            --no-daemon \
+            --max-workers=1 \
+            --console=plain \
+            --stacktrace
+
+      - name: Build APK
+        shell: bash
+        run: |
+          set -o pipefail
+
+          echo "=== MEMORY BEFORE BUILD ==="
+          free -h
+
+          echo "=== DISK BEFORE BUILD ==="
+          df -h /
+
+          chmod +x gradlew
+
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone \
+            --no-daemon \
+            --max-workers=1 \
+            --build-cache \
+            --console=plain \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            2>&1 | tee build.log
+
+          echo "=== MEMORY AFTER BUILD ==="
+          free -h
+
+      - name: Rename APK
+        if: success()
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p dist
+
+          APK=$(find . -type f -path '*/build/outputs/apk/*' -name '*.apk' | head -n 1)
+
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK not found."
+            exit 1
+          fi
+
+          cp "$APK" dist/VesperaClient.apk
+
+          echo "Final APK:"
+          ls -lh dist/VesperaClient.apk
+
+      - name: Show build error
+        if: always()
+        shell: bash
+        run: |
+          if [ -f build.log ]; then
+            echo "========== LAST 150 LINES =========="
+            tail -n 150 build.log
+          else
+            echo "Build log was not created."
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vespera-Build-Log
+          path: build.log
+          if-no-files-found: warn
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vespera-Client-APK
+          path: dist/VesperaClient.apk
+          if-no-files-found: error
