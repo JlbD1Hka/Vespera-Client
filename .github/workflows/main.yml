@@ -87,6 +87,23 @@ jobs:
         run: |
           set -e
 
+          # Повторяем скачивание, если GitHub или другой сервер не отвечает (раньше один зависший сервер ронял всю сборку)
+          clone_with_retry() {
+            local url="$1" path="$2" branch="$3" attempt
+            for attempt in 1 2 3 4 5; do
+              rm -rf "$path"
+              if [ -n "$branch" ]; then
+                if timeout 240 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --depth 1 --recurse-submodules --branch "$branch" "$url" "$path" < /dev/null; then return 0; fi
+              else
+                if timeout 240 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --depth 1 --recurse-submodules "$url" "$path" < /dev/null; then return 0; fi
+              fi
+              echo "Clone failed (attempt $attempt of 5): $url"
+              sleep $((attempt * 15))
+            done
+            echo "::error::Could not download $url"
+            return 1
+          }
+
           git config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
           while read -r key path; do
             section="${key%.path}"
@@ -100,11 +117,7 @@ jobs:
               continue
             fi
 
-            if [ -n "$branch" ]; then
-              git clone --depth 1 --recurse-submodules --branch "$branch" "$url" "$path"
-            else
-              git clone --depth 1 --recurse-submodules "$url" "$path"
-            fi
+            clone_with_retry "$url" "$path" "$branch"
           done
 
       - name: Fix Media module version
